@@ -86,7 +86,9 @@ Return ONLY a JSON object with exactly this shape:
   "agree": string[], "differ": string[], "uncertain": string[],   // where the bull, bear and risk views agree / differ / are unsure
   "limitations": string[]                   // anything that limited the reading (blurry, cropped axis, no volume, etc.)
 }
-Give at most 4 supports, 4 resistances, 4 patterns and 3 scenarios. Include all three perspectives (bull, bear, risk).
+${hints.mode === "quick"
+  ? 'QUICK SCAN: keep it short. Set every scenario to null, return an empty perspectives array, and leave agree, differ and uncertain empty. Give at most 3 supports, 3 resistances and 2 patterns.'
+  : "Give at most 4 supports, 4 resistances, 4 patterns and 3 scenarios. Include all three perspectives (bull, bear, risk)."}
 Keep every string short (under 25 words) and concrete, referencing visible levels where possible.
 
 Accuracy rules (follow strictly):
@@ -101,11 +103,14 @@ Accuracy rules (follow strictly):
   Do not list round numbers or gridlines just because they are on the axis.
 - Prices must come from the axis labels or price tags. If the axis is cut off or unreadable, set prices to null and say so in limitations.`;
 
-async function callGemini(key, image, mime, hints) {
+const TEST_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+
+async function callGemini(key, image, mime, hints, forcedModel) {
   const data = Buffer.from(await image.arrayBuffer()).toString("base64");
   // Less "thinking" = much faster replies. Deep mode gets more.
-  const thinkingLevel = hints.mode === "deep" ? "medium" : "low";
-  const makeBody = (withThinking) => ({
+  // Not every model accepts every level, so fall back step by step.
+  const levels = hints.mode === "deep" ? ["medium", "low", null] : ["minimal", "low", null];
+  const makeBody = (thinkingLevel) => ({
     contents: [
       {
         role: "user",
@@ -116,14 +121,23 @@ async function callGemini(key, image, mime, hints) {
       responseMimeType: "application/json",
       temperature: 0.2,
       maxOutputTokens: 8192,
-      ...(withThinking ? { thinkingConfig: { thinkingLevel } } : {}),
+      ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
     },
   });
   let lastError = null;
-  for (const model of MODELS) {
-    let result = await requestModel(key, model, makeBody(true));
-    // If this model doesn't accept the thinking setting, retry once without it.
-    if (result.status === 400 && /thinking/i.test(result.detail)) result = await requestModel(key, model, makeBody(false));
+  const models = forcedModel ? [forcedModel] : MODELS;
+  for (const model of models) {
+    let result;
+    for (const level of levels) {
+      result = await requestModel(key, model, makeBody(level));
+      if (!(result.status === 400 && /thinking/i.test(result.detail))) break;
+    }
+    // Model missing, overloaded or rate-limited: try the next one.
+    if ([404, 429, 500, 503].includes(result.status) && model !== models[models.length - 1]) {
+      lastError = new Error(`Model ${model} unavailable (${result.status})`);
+      console.warn(`model ${model} returned ${result.status}, trying next`);
+      continue;
+    }
     if (result.status === 404) {
       lastError = new Error(`Model ${model} not available`);
       continue;
@@ -337,6 +351,7 @@ export async function POST(request) {
     timeframe: str(form.get("timeframe"), 12),
     mode: oneOf(form.get("mode"), ["quick", "advanced", "deep"], "advanced"),
   };
+  const forcedModel = TEST_MODELS.includes(form.get("model")) ? form.get("model") : null;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -346,7 +361,7 @@ export async function POST(request) {
       try {
         stage("recognize", "running");
         const started = Date.now();
-        const { parsed, model } = await callGemini(key, image, mime, hints);
+        const { parsed, model } = await callGemini(key, image, mime, hints, forcedModel);
         console.log(`analyze ok: model=${model} mode=${hints.mode} ms=${Date.now() - started}`);
         if (parsed.isChart === false) {
           giveBackQuota(ip);
