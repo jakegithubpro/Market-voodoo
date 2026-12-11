@@ -87,46 +87,71 @@ Return ONLY a JSON object with exactly this shape:
   "limitations": string[]                   // anything that limited the reading (blurry, cropped axis, no volume, etc.)
 }
 Give at most 4 supports, 4 resistances, 4 patterns and 3 scenarios. Include all three perspectives (bull, bear, risk).
-Keep every string short and concrete, referencing visible levels where possible.`;
+Keep every string short (under 25 words) and concrete, referencing visible levels where possible.
+
+Accuracy rules (follow strictly):
+- Many charts are noisy and show no clean setup. Saying so is a valid, useful answer. If the structure is unclear or choppy,
+  use bias "neutral" or "conflicting" and evidenceStrength "weak" or "insufficient".
+- evidenceStrength "strong" only when several independent visible signals agree (trend structure, a level holding repeatedly,
+  a clear breakout). One big candle is never strong evidence on its own.
+- Patterns: only list a pattern if its textbook shape is clearly visible. If none is, return an empty patterns array.
+  Status "confirmed" ONLY if a candle has visibly CLOSED beyond the pattern's boundary; otherwise "forming", or "ambiguous" if it
+  could be read more than one way. When in doubt, choose "forming" or "ambiguous", not "confirmed".
+- Levels: only include a support or resistance where price has visibly reacted at least twice, and count those touches honestly.
+  Do not list round numbers or gridlines just because they are on the axis.
+- Prices must come from the axis labels or price tags. If the axis is cut off or unreadable, set prices to null and say so in limitations.`;
 
 async function callGemini(key, image, mime, hints) {
   const data = Buffer.from(await image.arrayBuffer()).toString("base64");
-  const body = {
+  // Less "thinking" = much faster replies. Deep mode gets more.
+  const thinkingLevel = hints.mode === "deep" ? "medium" : "low";
+  const makeBody = (withThinking) => ({
     contents: [
       {
         role: "user",
         parts: [{ inline_data: { mime_type: mime, data } }, { text: PROMPT(hints) }],
       },
     ],
-    generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
-  };
+    generationConfig: {
+      responseMimeType: "application/json",
+      temperature: 0.2,
+      maxOutputTokens: 8192,
+      ...(withThinking ? { thinkingConfig: { thinkingLevel } } : {}),
+    },
+  });
   let lastError = null;
   for (const model of MODELS) {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-goog-api-key": key },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(55000),
-      }
-    );
-    if (res.status === 404) {
+    let result = await requestModel(key, model, makeBody(true));
+    // If this model doesn't accept the thinking setting, retry once without it.
+    if (result.status === 400 && /thinking/i.test(result.detail)) result = await requestModel(key, model, makeBody(false));
+    if (result.status === 404) {
       lastError = new Error(`Model ${model} not available`);
       continue;
     }
-    if (!res.ok) {
-      const detail = await res.text().catch(() => "");
-      const err = new Error(`Gemini error ${res.status}: ${detail.slice(0, 300)}`);
-      err.status = res.status;
+    if (result.status !== 200) {
+      const err = new Error(`Gemini error ${result.status}: ${result.detail.slice(0, 300)}`);
+      err.status = result.status;
       throw err;
     }
-    const out = await res.json();
-    const text = (out.candidates?.[0]?.content?.parts || []).map((p) => p.text || "").join("");
+    const text = (result.json.candidates?.[0]?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
     if (!text) throw new Error("Gemini returned an empty response");
     return { parsed: parseJson(text), model };
   }
   throw lastError || new Error("No Gemini model available");
+}
+
+async function requestModel(key, model, body) {
+  const res = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(55000),
+    }
+  );
+  if (res.ok) return { status: 200, json: await res.json(), detail: "" };
+  return { status: res.status, json: null, detail: await res.text().catch(() => "") };
 }
 
 function parseJson(text) {
@@ -157,7 +182,7 @@ function levels(raw, kind, lastPrice) {
   const prefix = kind === "support" ? "S" : "R";
   return (Array.isArray(raw) ? raw : [])
     .map((l) => ({ price: num(l?.price), strength: oneOf(l?.strength, ["strong", "moderate", "weak"], "moderate"), touches: Math.max(0, Math.round(num(l?.touches) ?? 0)), y: num(l?.y) }))
-    .filter((l) => l.price !== null)
+    .filter((l) => l.price !== null && l.touches >= 1)
     .sort((a, b) => (kind === "support" ? b.price - a.price : a.price - b.price))
     .slice(0, 4)
     .map((l, i) => {
@@ -320,7 +345,9 @@ export async function POST(request) {
       const stage = (name, status, detail) => send({ type: "stage", stage: name, status, ...(detail ? { detail } : {}) });
       try {
         stage("recognize", "running");
+        const started = Date.now();
         const { parsed, model } = await callGemini(key, image, mime, hints);
+        console.log(`analyze ok: model=${model} mode=${hints.mode} ms=${Date.now() - started}`);
         if (parsed.isChart === false) {
           giveBackQuota(ip);
           stage("recognize", "failed", "This doesn't look like a price chart.");
