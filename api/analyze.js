@@ -6,10 +6,15 @@
 const MAX_BYTES = 15 * 1024 * 1024;
 const ALLOWED_TYPES = ["image/png", "image/jpeg", "image/webp"];
 const DAILY_LIMIT = Number(process.env.ANALYSES_PER_DAY || 10);
-const MODELS = (process.env.GEMINI_MODEL || "gemini-flash-latest,gemini-3.6-flash,gemini-3.5-flash")
-  .split(",")
-  .map((m) => m.trim())
-  .filter(Boolean);
+// Pinned model versions (tested Dec 2026: 3.6 Flash ~8s and accurate; Lite ~5s).
+// The "latest" aliases change without notice; the newest Flash took 40s+ per chart.
+// The first model that answers is used; the rest are backups if one is overloaded or retired.
+const MODELS_BY_MODE = {
+  quick: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash"],
+  advanced: ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+  deep: ["gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite"],
+};
+const OVERRIDE = (process.env.GEMINI_MODEL || "").split(",").map((m) => m.trim()).filter(Boolean);
 
 // Per-visitor daily counter. It lives in the function's memory, so it resets
 // when Vercel starts a fresh instance. Good enough to stop casual abuse.
@@ -103,9 +108,7 @@ Accuracy rules (follow strictly):
   Do not list round numbers or gridlines just because they are on the axis.
 - Prices must come from the axis labels or price tags. If the axis is cut off or unreadable, set prices to null and say so in limitations.`;
 
-const TEST_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
-
-async function callGemini(key, image, mime, hints, forcedModel) {
+async function callGemini(key, image, mime, hints) {
   const data = Buffer.from(await image.arrayBuffer()).toString("base64");
   // Less "thinking" = much faster replies. Deep mode gets more.
   // Not every model accepts every level, so fall back step by step.
@@ -125,7 +128,7 @@ async function callGemini(key, image, mime, hints, forcedModel) {
     },
   });
   let lastError = null;
-  const models = forcedModel ? [forcedModel] : MODELS;
+  const models = OVERRIDE.length ? OVERRIDE : MODELS_BY_MODE[hints.mode];
   for (const model of models) {
     let result;
     for (const level of levels) {
@@ -351,7 +354,6 @@ export async function POST(request) {
     timeframe: str(form.get("timeframe"), 12),
     mode: oneOf(form.get("mode"), ["quick", "advanced", "deep"], "advanced"),
   };
-  const forcedModel = TEST_MODELS.includes(form.get("model")) ? form.get("model") : null;
 
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
@@ -361,7 +363,7 @@ export async function POST(request) {
       try {
         stage("recognize", "running");
         const started = Date.now();
-        const { parsed, model } = await callGemini(key, image, mime, hints, forcedModel);
+        const { parsed, model } = await callGemini(key, image, mime, hints);
         console.log(`analyze ok: model=${model} mode=${hints.mode} ms=${Date.now() - started}`);
         if (parsed.isChart === false) {
           giveBackQuota(ip);
